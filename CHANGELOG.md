@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Improvements
+
+- `ai mcp` serves MCP `2026-07-28` requests that carry the protocol version in `_meta`, including `server/discover`, result types, and cache hints, and still serves `2025-11-25` and older clients through `initialize`.
+- `ai mcp` reports progress for tool calls that send a `progressToken`, honors `notifications/cancelled`, rejects duplicate in-flight request ids, and limits concurrent tool calls to eight.
+- `ai mcp` answers `shutdown` immediately and then waits for in-flight calls before exiting. `AI_CLI_MCP_DRAIN_TIMEOUT_MS` sets that wait (default `30000`).
+
+### Bug Fixes
+
+- `ai mcp` sends `SIGTERM` to tool processes and escalates to `SIGKILL` after two seconds, so a cancelled or timed-out call can clean up.
+
 ## 0.9.2
 
 <!-- release:start -->

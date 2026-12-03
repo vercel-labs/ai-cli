@@ -1,8 +1,14 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { createInterface } from "node:readline";
 
-import pkg from "../../package.json";
 import type { Command, CommandDefinition } from "../lib/command.js";
+import {
+  createMcpServer,
+  DEFAULT_DRAIN_TIMEOUT_MS,
+  KILL_GRACE_MS,
+  type ToolCallContext,
+} from "../lib/mcp-transport.js";
+
+export { KILL_GRACE_MS };
 
 type Profile = "core" | "media" | "all";
 
@@ -498,7 +504,47 @@ export function toolResult(run: Run): CallToolResult {
   };
 }
 
-async function killChild(child: ChildProcess): Promise<void> {
+function signalGroup(pid: number, signal: NodeJS.Signals): void {
+  try {
+    process.kill(-pid, signal);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ESRCH") {
+      process.stderr.write(
+        `${error instanceof Error ? error.message : String(error)}\n`
+      );
+    }
+  }
+}
+
+function waitForExit(child: ChildProcess, ms: number): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null)
+    return Promise.resolve();
+  return new Promise((resolve) => {
+    let timer: NodeJS.Timeout | undefined;
+    const done = () => {
+      if (timer) clearTimeout(timer);
+      child.off("exit", done);
+      resolve();
+    };
+    timer = setTimeout(done, ms);
+    child.once("exit", done);
+  });
+}
+
+const kills = new WeakMap<ChildProcess, Promise<void>>();
+
+/** Start one kill sequence per child, however many callers ask. */
+export function killChild(child: ChildProcess): Promise<void> {
+  if (!child.pid) return Promise.resolve();
+  const pending = kills.get(child);
+  if (pending) return pending;
+  const kill = terminateChild(child);
+  kills.set(child, kill);
+  return kill;
+}
+
+/** Ask the child's process group to exit, then force it after a grace period. */
+async function terminateChild(child: ChildProcess): Promise<void> {
   if (!child.pid) return;
   if (process.platform === "win32") {
     await new Promise<void>((resolve) => {
@@ -512,20 +558,18 @@ async function killChild(child: ChildProcess): Promise<void> {
     });
     return;
   }
-  try {
-    process.kill(-child.pid, "SIGKILL");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ESRCH")
-      process.stderr.write(
-        `${error instanceof Error ? error.message : String(error)}\n`
-      );
+  signalGroup(child.pid, "SIGTERM");
+  await waitForExit(child, KILL_GRACE_MS);
+  if (child.exitCode === null && child.signalCode === null) {
+    signalGroup(child.pid, "SIGKILL");
   }
 }
 
 function runTool(
   command: { argv: string[]; stdin?: string },
   args: Record<string, unknown>,
-  children: Set<ChildProcess>
+  children: Set<ChildProcess>,
+  signal?: AbortSignal
 ): Promise<CallToolResult> {
   return new Promise((resolve) => {
     const env: NodeJS.ProcessEnv = { ...process.env, NO_COLOR: "1" };
@@ -551,6 +595,7 @@ function runTool(
     let stdout = "";
     let stderr = "";
     let timedOut = false;
+    let aborted = false;
     let spawnError: string | undefined;
     child.stdout!.setEncoding("utf8").on("data", (chunk: string) => {
       stdout += chunk;
@@ -565,12 +610,30 @@ function runTool(
       timedOut = true;
       void killChild(child);
     }, timeoutMs);
-    child.once("close", (code, signal) => {
+    const onAbort = () => {
+      aborted = true;
       clearTimeout(timer);
+      void killChild(child);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    child.once("close", (code, exitSignal) => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
       children.delete(child);
+      if (aborted) {
+        resolve(errorResult("tool call aborted"));
+        return;
+      }
       resolve(
         spawnError === undefined
-          ? toolResult({ code, signal, stdout, stderr, timedOut, timeoutMs })
+          ? toolResult({
+              code,
+              signal: exitSignal,
+              stdout,
+              stderr,
+              timedOut,
+              timeoutMs,
+            })
           : errorResult(spawnError)
       );
     });
@@ -581,6 +644,62 @@ function runTool(
       child.stdin.end(command.stdin);
     }
   });
+}
+
+/** List a profile's tools and run them as child CLI processes. */
+export function createToolMethods(
+  tools: ReturnType<typeof buildTools>,
+  profile: Profile,
+  children: Set<ChildProcess>
+) {
+  const listed = tools
+    .filter((tool) => PROFILES[profile].includes(tool.name))
+    .map(({ name, description, inputSchema, annotations }) => ({
+      name,
+      description,
+      inputSchema,
+      annotations,
+    }));
+  const callTool = async (
+    name: string,
+    args: unknown,
+    ctx: ToolCallContext
+  ): Promise<CallToolResult> => {
+    if (!PROFILES[profile].includes(name)) {
+      return errorResult(
+        `${name} is not enabled in profile ${profile}; start the server with \`ai mcp --profile media\` or \`--profile all\``
+      );
+    }
+    const command = toolArgv(tools, name, args);
+    if ("error" in command) return errorResult(command.error);
+    return runTool(
+      command,
+      isObject(args) ? args : {},
+      children,
+      ctx.signal
+    ).catch((error: unknown) =>
+      errorResult(error instanceof Error ? error.message : String(error))
+    );
+  };
+  return { listed, callTool };
+}
+
+/** Parse `AI_CLI_MCP_DRAIN_TIMEOUT_MS`, warning and falling back when invalid. */
+export function parseDrainTimeout(value: string | undefined): number {
+  if (value === undefined) return DEFAULT_DRAIN_TIMEOUT_MS;
+  const trimmed = value.trim();
+  if (trimmed === "") return DEFAULT_DRAIN_TIMEOUT_MS;
+  if (!/^\d+$/.test(trimmed)) return warnDrainTimeout(value);
+  const parsed = Number(trimmed);
+  if (parsed > 2_147_483_647) return warnDrainTimeout(value);
+  return parsed;
+}
+
+function warnDrainTimeout(value: string): number {
+  process.stderr.write(
+    `Ignoring AI_CLI_MCP_DRAIN_TIMEOUT_MS=${JSON.stringify(value)}; expected an integer from 0 to 2147483647\n`
+  );
+  return DEFAULT_DRAIN_TIMEOUT_MS;
 }
 
 /** Serve newline-delimited MCP requests on stdin and stdout. */
@@ -610,140 +729,29 @@ export async function runMcp(program: Command, args: string[]): Promise<void> {
       return;
     }
   }
-  const listedTools = tools
-    .filter((tool) => PROFILES[profile].includes(tool.name))
-    .map(({ name, description, inputSchema, annotations }) => ({
-      name,
-      description,
-      inputSchema,
-      annotations,
-    }));
   const children = new Set<ChildProcess>();
-  const pending = new Set<Promise<void>>();
-  const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
-  let ending = false;
-  let terminating = false;
-  const endInput = () => {
-    ending = true;
-    input.close();
-    process.stdin.pause();
-  };
-  const terminate = async () => {
-    if (terminating) return;
-    terminating = true;
-    endInput();
-    await Promise.all([...children].map(killChild));
-    process.exit(0);
-  };
-  const send = (message: unknown) => {
-    if (!terminating) process.stdout.write(JSON.stringify(message) + "\n");
-  };
-  const rpcError = (id: unknown, code: number, message: string) => {
-    send({ jsonrpc: "2.0", id, error: { code, message } });
-  };
-  const respond = async (request: Record<string, unknown>) => {
-    const id = request.id;
-    let result: unknown;
-    switch (request.method) {
-      case "initialize":
-        result = {
-          protocolVersion: "2025-11-25",
-          capabilities: { tools: {} },
-          serverInfo: { name: "ai", version: pkg.version },
-        };
-        break;
-      case "ping":
-        result = {};
-        break;
-      case "tools/list":
-        result = { tools: listedTools };
-        break;
-      case "tools/call": {
-        const params = isObject(request.params) ? request.params : {};
-        const name = params.name;
-        if (!tools.some((tool) => tool.name === name)) {
-          rpcError(
-            id,
-            -32602,
-            `Unknown tool: ${typeof name === "string" ? name : JSON.stringify(name)}`
-          );
-          return;
-        }
-        if (!PROFILES[profile].includes(name as string)) {
-          result = errorResult(
-            `${name} is not enabled in profile ${profile}; start the server with \`ai mcp --profile media\` or \`--profile all\``
-          );
-          break;
-        }
-        const command = toolArgv(tools, name as string, params.arguments);
-        if ("error" in command) {
-          result = errorResult(command.error);
-        } else {
-          result = await runTool(
-            command,
-            (params.arguments ?? {}) as Record<string, unknown>,
-            children
-          ).catch((error: unknown) =>
-            errorResult(error instanceof Error ? error.message : String(error))
-          );
-        }
-        break;
-      }
-      case "shutdown":
-        send({ jsonrpc: "2.0", id, result: {} });
-        endInput();
-        return;
-      default:
-        rpcError(id, -32601, "Method not found");
-        return;
-    }
-    send({ jsonrpc: "2.0", id, result });
+  const { listed, callTool } = createToolMethods(tools, profile, children);
+  const server = createMcpServer({
+    tools: listed,
+    toolNames: tools.map((tool) => tool.name),
+    callTool,
+    capabilities: { tools: {} },
+    instructions:
+      "Generate text, images, video, and audio, and make typed decisions with the ai CLI.",
+    drainTimeoutMs: parseDrainTimeout(process.env.AI_CLI_MCP_DRAIN_TIMEOUT_MS),
+  });
+  const terminate = () => {
+    server.terminate();
+    void Promise.all([...children].map(killChild)).finally(() =>
+      process.exit(0)
+    );
   };
   process.stdout.on("error", terminate);
   process.stdout.on("close", terminate);
   const signals = ["SIGTERM", "SIGINT", "SIGHUP"] as const;
   for (const signal of signals) process.on(signal, terminate);
-  const closed = new Promise<void>((resolve) => {
-    input.once("close", () => {
-      ending = true;
-      resolve();
-    });
-  });
-  input.on("line", (line) => {
-    if (ending || !line.trim()) return;
-    let request: unknown;
-    try {
-      request = JSON.parse(line);
-    } catch {
-      rpcError(null, -32700, "Parse error");
-      return;
-    }
-    const id = isObject(request) ? request.id : undefined;
-    const validId =
-      typeof id === "string" || typeof id === "number" || id === undefined;
-    if (
-      !isObject(request) ||
-      request.jsonrpc !== "2.0" ||
-      typeof request.method !== "string" ||
-      !validId
-    ) {
-      rpcError(validId ? (id ?? null) : null, -32600, "Invalid Request");
-      return;
-    }
-    if (!Object.hasOwn(request, "id")) return;
-    const task = respond(request).catch((error: unknown) =>
-      rpcError(
-        request.id,
-        -32603,
-        error instanceof Error ? error.message : String(error)
-      )
-    );
-    pending.add(task);
-    void task.finally(() => pending.delete(task));
-  });
   try {
-    await closed;
-    await Promise.all(pending);
+    await server.run();
   } finally {
     process.stdout.off("error", terminate);
     process.stdout.off("close", terminate);

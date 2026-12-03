@@ -1,3 +1,4 @@
+import { spawn as spawnProcess, type ChildProcess } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -24,6 +25,8 @@ import { appendFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 const png = ${JSON.stringify(pngBase64)};
 const mode = process.env.TEST_MODE;
+if (mode === 'hang-ignore-term' && !process.argv.includes('mcp')) process.on('SIGTERM', () => {});
+if (process.env.TEST_PID_FILE) appendFileSync(process.env.TEST_PID_FILE, process.pid + '\\n');
 let statuses = 0;
 let imageCalls = 0;
 let textCalls = 0;
@@ -32,7 +35,7 @@ globalThis.fetch = async (url, init) => {
   const headers = Object.fromEntries(new Headers(init?.headers));
   const route = new URL(String(url)).pathname;
   appendFileSync(process.env.TEST_REQUESTS, JSON.stringify({ url: String(url), route, body, headers }) + '\\n');
-  if (mode === 'hang') return new Promise(() => setInterval(() => {}, 1000));
+  if (mode === 'hang' || mode === 'hang-ignore-term') return new Promise(() => setInterval(() => {}, 1000));
   if (route.endsWith('/models')) {
     if (mode === 'catalog-failure') return new Response('', { status: 503 });
     if (mode === 'catalog-malformed') return Response.json({ data: {} });
@@ -150,5 +153,44 @@ createRequire(${JSON.stringify(import.meta.url)})('undici').fetch = globalThis.f
       .map((line) => JSON.parse(line));
     return { stdout, stderr, exitCode, requests };
   }
-  return { directory, image, json, run };
+  const spawned = new Set<ChildProcess>();
+  afterAll(() => {
+    for (const child of spawned) child.kill("SIGKILL");
+  });
+  function spawn(
+    args: string[],
+    options: { mode?: string; env?: NodeJS.ProcessEnv } = {}
+  ) {
+    const requestPath = join(directory, `${crypto.randomUUID()}.jsonl`);
+    writeFileSync(requestPath, "");
+    const pidFile = join(directory, `${crypto.randomUUID()}.pids`);
+    writeFileSync(pidFile, "");
+    const child = spawnProcess(
+      process.execPath,
+      [
+        "--import",
+        preload,
+        join(import.meta.dirname, "../../dist/index.js"),
+        ...args,
+      ],
+      {
+        cwd: directory,
+        env: {
+          ...process.env,
+          AI_GATEWAY_API_KEY: "test-key",
+          AI_CLI_OUTPUT_DIR: "",
+          TEST_REQUESTS: requestPath,
+          TEST_PID_FILE: pidFile,
+          TEST_MODE: options.mode ?? "",
+          ...options.env,
+        },
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+      }
+    );
+    spawned.add(child);
+    child.once("close", () => spawned.delete(child));
+    return { child, pidFile };
+  }
+  return { directory, image, json, run, spawn };
 }

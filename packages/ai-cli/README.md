@@ -562,6 +562,11 @@ Set `AI_GATEWAY_TEAM_ID_OR_SLUG` in the server environment to select a Gateway
 team. Tools reject `--scope` and other Gateway connection flags, including in
 `extraArgs`.
 
+The server speaks MCP 2026-07-28 and also serves clients that use the
+`initialize` handshake from 2025-11-25 and older. Set
+`AI_CLI_MCP_DRAIN_TIMEOUT_MS` to change how long `shutdown` waits for in-flight
+tool calls (default `30000`).
+
 See [MCP](https://ai-cli.dev/docs/mcp) for configuring MCP clients, profiles, and tools.
 
 ### Multi-Model Comparison
