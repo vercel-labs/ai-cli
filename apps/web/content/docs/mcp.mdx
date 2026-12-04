@@ -4,8 +4,9 @@ description: Run ai-cli as a stdio MCP server with typed tools for every command
 ---
 
 `ai mcp` starts a stdio MCP server that exposes every `ai` command as a typed
-tool. It speaks newline-delimited JSON-RPC 2.0 over stdin and stdout and
-supports MCP 2025-11-25 tools. Diagnostics go to stderr.
+tool. It speaks newline-delimited JSON-RPC 2.0 over stdin and stdout, serves the
+MCP 2026-07-28 protocol, and keeps serving clients that use the `initialize`
+handshake from 2025-11-25 or older. Diagnostics go to stderr.
 
 ```bash
 ai mcp
@@ -91,6 +92,7 @@ codex mcp add ai --env AI_GATEWAY_API_KEY=your-vercel-ai-gateway-api-key --env A
 | --- | --- |
 | `AI_GATEWAY_API_KEY` | Vercel AI Gateway API key. Required. |
 | `AI_CLI_OUTPUT_DIR` | Absolute directory for generated files. Without it, files land in each call's `cwd`. |
+| `AI_CLI_MCP_DRAIN_TIMEOUT_MS` | How long `shutdown` waits for in-flight tool calls, in milliseconds (default `30000`). |
 | `AI_GATEWAY_BASE_URL`, `AI_GATEWAY_TEAM_ID_OR_SLUG` | Optional Gateway overrides. Agents cannot set these. |
 
 Add `--profile all` to the command for the video and audio tools. opencode stops
@@ -110,6 +112,40 @@ tool calls after 30 seconds unless `timeout` is raised, as in the example.
 | `audio_transcribe` | media | `ai audio transcribe` |
 
 `media` contains the four media tools. `all` contains all eight tools.
+
+## Protocol versions
+
+Modern clients send `io.modelcontextprotocol/protocolVersion` and
+`io.modelcontextprotocol/clientCapabilities` in each request's `_meta`.
+`server/discover` reports the supported versions, the server capabilities, and a
+one-hour cache hint. Tool lists carry a five-minute cache hint, and every modern
+result includes `resultType` and the server identity in `_meta`. A request that
+omits `_meta` after a modern request fails with an error that names the missing
+field.
+
+`ping` is the exception. After `server/discover`, a request without `_meta` can
+still be a `ping`, so clients can check liveness.
+
+Legacy clients opt in by calling `initialize` first, and keep the handshake they
+already use. The server answers with `2025-11-25` unless the client asks for
+`2025-06-18`, `2025-03-26`, or `2024-11-05`. Those sessions receive plain
+results without the modern fields.
+
+## Limits and shutdown
+
+The server accepts requests up to 4 MiB per line and runs at most eight tool
+calls at once. Extra calls fail with `Server busy` until a slot frees up.
+Duplicate in-flight request ids are rejected instead of being answered twice.
+
+When a tool call includes a `progressToken`, the server sends a
+`notifications/progress` message every second until the call finishes. A
+`notifications/cancelled` message stops that call and its child process.
+
+`shutdown` answers immediately and waits for in-flight calls to finish. If the
+client closes stdin, the server drains the same way. Tool processes receive
+`SIGTERM` first and `SIGKILL` two seconds later when they do not exit. Set
+`AI_CLI_MCP_DRAIN_TIMEOUT_MS` to change how long the drain waits (default
+`30000`, range `0` to `2147483647`).
 
 ## Results
 
