@@ -74,7 +74,16 @@ describe("parseDrainTimeout", () => {
 test.skipIf(process.platform === "win32")(
   "killChild coalesces cleanup for one child",
   async () => {
-    const kill = vi.spyOn(process, "kill").mockImplementation(() => true);
+    const kill = vi
+      .spyOn(process, "kill")
+      .mockImplementation((_pid, signal) => {
+        if (signal === 0) {
+          const err = new Error("ESRCH") as NodeJS.ErrnoException;
+          err.code = "ESRCH";
+          throw err;
+        }
+        return true;
+      });
     try {
       const child = {
         pid: 2_147_483_646,
@@ -87,8 +96,9 @@ test.skipIf(process.platform === "win32")(
       const second = killChild(child);
       expect(second).toBe(first);
       await first;
-      expect(kill).toHaveBeenCalledTimes(1);
-      expect(kill).toHaveBeenCalledWith(-2_147_483_646, "SIGTERM");
+      const signals = kill.mock.calls.filter(([, sig]) => sig !== 0);
+      expect(signals).toHaveLength(1);
+      expect(signals[0]).toEqual([-2_147_483_646, "SIGTERM"]);
     } finally {
       kill.mockRestore();
     }
@@ -642,4 +652,36 @@ test("E10 forces a stuck child down with SIGKILL after the grace period", async 
     expect(Date.now() - started).toBeGreaterThanOrEqual(1500);
   }
   expect(closed.code).toBe(0);
+});
+
+test("E11 kills a surviving descendant after the leader exits on SIGTERM", async () => {
+  if (process.platform === "win32") return;
+  const { spawn } = await import("node:child_process");
+  const { killChild } = await import("./mcp.js");
+  // Leader spawns a grandchild in the same process group that ignores SIGTERM, then exits on SIGTERM.
+  const leader = spawn(
+    process.execPath,
+    [
+      "-e",
+      `const { spawn } = require("node:child_process");
+       const gc = spawn(process.execPath, ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"], { stdio: "ignore" });
+       process.stdout.write(String(gc.pid) + "\\n");
+       process.on("SIGTERM", () => process.exit(0));
+       setInterval(() => {}, 1000);`,
+    ],
+    { detached: true, stdio: ["ignore", "pipe", "ignore"] }
+  );
+  const grandchildPid = await new Promise<number>((resolve, reject) => {
+    let out = "";
+    leader.stdout.on("data", (chunk: Buffer) => {
+      out += chunk.toString();
+      const line = out.split("\n")[0]?.trim();
+      if (line && /^\d+$/.test(line)) resolve(Number(line));
+    });
+    leader.once("error", reject);
+  });
+  expect(alive(grandchildPid)).toBe(true);
+  await killChild(leader);
+  await waitUntil(() => !alive(grandchildPid));
+  expect(alive(grandchildPid)).toBe(false);
 });

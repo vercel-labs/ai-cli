@@ -516,6 +516,15 @@ function signalGroup(pid: number, signal: NodeJS.Signals): void {
   }
 }
 
+function groupAlive(pid: number): boolean {
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
 function waitForExit(child: ChildProcess, ms: number): Promise<void> {
   if (child.exitCode !== null || child.signalCode !== null)
     return Promise.resolve();
@@ -529,6 +538,22 @@ function waitForExit(child: ChildProcess, ms: number): Promise<void> {
     timer = setTimeout(done, ms);
     child.once("exit", done);
   });
+}
+
+async function waitForGroupExit(
+  child: ChildProcess,
+  pid: number,
+  ms: number
+): Promise<void> {
+  const deadline = Date.now() + ms;
+  await waitForExit(child, ms);
+  while (groupAlive(pid)) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    await new Promise((resolve) =>
+      setTimeout(resolve, Math.min(25, remaining))
+    );
+  }
 }
 
 const kills = new WeakMap<ChildProcess, Promise<void>>();
@@ -558,10 +583,14 @@ async function terminateChild(child: ChildProcess): Promise<void> {
     });
     return;
   }
-  signalGroup(child.pid, "SIGTERM");
-  await waitForExit(child, KILL_GRACE_MS);
-  if (child.exitCode === null && child.signalCode === null) {
-    signalGroup(child.pid, "SIGKILL");
+  const pid = child.pid;
+  signalGroup(pid, "SIGTERM");
+  await waitForGroupExit(child, pid, KILL_GRACE_MS);
+  if (
+    (child.exitCode === null && child.signalCode === null) ||
+    groupAlive(pid)
+  ) {
+    signalGroup(pid, "SIGKILL");
   }
 }
 
